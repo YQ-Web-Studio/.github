@@ -218,13 +218,17 @@ jobs:
             fi
           fi
 
-          # 6. Evaluate review verdict with strict affirmative checks
+          # 6. Evaluate review verdict: prefer structured review-state JSON (ignores resolved findings),
+          #    falling back to text heuristics with <details> resolved history & HTML comments stripped.
           REQUEST_CHANGES=false
-          if echo "$LATEST_COMMENT" | grep -Eqi "Require changes|Risk level</strong>:\s*(Medium|Moderate|High|Critical)|🔴\s*\*?\*?Critical|🟠\s*\*?\*?Major|🟡\s*\*?\*?(Medium|Moderate|Minor Bug)"; then
-            REQUEST_CHANGES=true
-          elif echo "$LATEST_COMMENT" | grep -qi "No concerns found"; then
-            REQUEST_CHANGES=false
-          elif [ -n "$JSON_PAYLOAD" ] && echo "$JSON_PAYLOAD" | jq -e . >/dev/null 2>&1; then
+          ACTIVE_COMMENT_BODY=$(printf '%s' "$LATEST_COMMENT" | python3 -c '
+import re, sys
+s = sys.stdin.read()
+s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+s = re.sub(r"<details\b[^>]*>.*?</details>", "", s, flags=re.S | re.I)
+sys.stdout.write(s)
+' 2>/dev/null || echo "$LATEST_COMMENT")
+          if [ -n "$JSON_PAYLOAD" ] && echo "$JSON_PAYLOAD" | jq -e . >/dev/null 2>&1; then
             ACTIVE_COUNT=$(echo "$JSON_PAYLOAD" | jq -r --arg sha "$HEAD_SHA" '[.findings[]? | select(.state == "ACTIVE" and .last_seen_head_sha == $sha)] | length' 2>/dev/null || echo -1)
             if [ "$ACTIVE_COUNT" -gt 0 ]; then
               REQUEST_CHANGES=true
@@ -234,8 +238,12 @@ jobs:
               echo "⚠️ Failed to evaluate active findings count from review state payload."
               exit 0
             fi
+          elif echo "$ACTIVE_COMMENT_BODY" | grep -Eqi "Require changes|Risk level</strong>:\s*(Medium|Moderate|High|Critical)|🔴\s*\*?\*?Critical|🟠\s*\*?\*?Major|🟡\s*\*?\*?(Medium|Moderate|Minor Bug)"; then
+            REQUEST_CHANGES=true
+          elif echo "$ACTIVE_COMMENT_BODY" | grep -qi "No concerns found"; then
+            REQUEST_CHANGES=false
           elif echo "$LATEST_COMMENT" | grep -Eqi "<!-- pr-agent:review:full -->|PR Reviewer Guide"; then
-            if echo "$LATEST_COMMENT" | grep -Eqi "Key issues to review|Recommended focus areas"; then
+            if echo "$ACTIVE_COMMENT_BODY" | grep -Eqi "Key issues to review|Recommended focus areas"; then
               echo "⚠️ Review comment lists focus areas without structured review-state payload. Skipping automated approval."
               exit 0
             fi
